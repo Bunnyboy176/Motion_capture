@@ -22,7 +22,7 @@ button:disabled{opacity:.4;cursor:default}
 </head><body>
 <header><h1>Motion capture</h1>
 <label>Video <input type="file" id="vfile" accept="video/*"></label>
-<label>Character (.glb or .fbx) <input type="file" id="mfile" accept=".glb,.fbx"></label>
+<label>Character (.glb, .fbx or .zip) <input type="file" id="mfile" accept=".glb,.fbx,.zip"></label>
 <button id="capture" disabled>Capture motion</button>
 <button id="export" disabled>Download animation</button></header>
 <main><div><video id="video" muted playsinline></video></div><div id="stage"></div></main>
@@ -34,6 +34,8 @@ import * as THREE from 'three';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {FBXLoader} from 'three/addons/loaders/FBXLoader.js';
+import {TGALoader} from 'three/addons/loaders/TGALoader.js';
+import {unzipSync} from 'three/addons/libs/fflate.module.js';
 import {GLTFExporter} from 'three/addons/exporters/GLTFExporter.js';
 import {FilesetResolver,PoseLandmarker} from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
 
@@ -58,11 +60,41 @@ function ready(){
 }
 $('vfile').onchange=e=>{const f=e.target.files[0];if(!f)return;frames=[];video.src=URL.createObjectURL(f);video.onloadeddata=()=>{ready();say('Video loaded. Press Capture motion.')};video.onerror=()=>say('This browser cannot play that video. Try an MP4 (H.264).')};
 
+const base=n=>n.split(/[\\/]/).pop().toLowerCase();
+// Reads a ZIP (and any ZIP inside it) into a list of files by name
+function unzip(bytes,files=new Map()){
+  for(const [path,data] of Object.entries(unzipSync(bytes))){
+    if(path.startsWith('__MACOSX')||path.endsWith('/'))continue;
+    if(/\.zip$/i.test(path))unzip(data,files);else files.set(base(path),data);
+  }
+  return files;
+}
+async function loadModel(f){
+  let name=f.name, data=await f.arrayBuffer(), files=new Map();
+  const manager=new THREE.LoadingManager();
+  if(/\.zip$/i.test(name)){
+    files=unzip(new Uint8Array(data));
+    name=[...files.keys()].find(n=>/\.(fbx|glb|gltf)$/.test(n));
+    if(!name)throw new Error('the ZIP has no .fbx, .glb or .gltf model');
+    data=files.get(name).slice().buffer;
+  }
+  const urls=new Map([...files].map(([n,d])=>[n,URL.createObjectURL(new Blob([d]))]));
+  manager.setURLModifier(u=>/^(blob|data):/.test(u)?u:urls.get(base(decodeURI(u)))||u);
+  manager.addHandler(/\.tga$/i,new TGALoader(manager));
+  const obj=/\.fbx$/i.test(name)?new FBXLoader(manager).parse(data,''):(await new GLTFLoader(manager).parseAsync(data,'')).scene;
+  // if the model names no colour texture, use an obvious one from the ZIP
+  const colour=[...urls.keys()].filter(n=>/(diff|albedo|base.?colou?r).*\.(png|jpe?g|tga)$/.test(n));
+  if(colour.length==1){
+    const tex=(colour[0].endsWith('.tga')?new TGALoader(manager):new THREE.TextureLoader(manager)).load(urls.get(colour[0]));
+    tex.colorSpace=THREE.SRGBColorSpace;
+    obj.traverse(o=>{if(o.isMesh)for(const m of [o.material].flat())if(!m.map){m.map=tex;m.color.set(0xffffff);m.needsUpdate=true}});
+  }
+  return obj;
+}
 $('mfile').onchange=async e=>{
   const f=e.target.files[0];if(!f)return;
   try{
-    const data=await f.arrayBuffer();
-    const obj=/\.fbx$/i.test(f.name)?new FBXLoader().parse(data,''):(await new GLTFLoader().parseAsync(data,'')).scene;
+    const obj=await loadModel(f);
     if(model)scene.remove(model);
     model=new THREE.Group();model.add(obj);scene.add(model);
     rig=buildRig(obj);ready();
@@ -130,14 +162,14 @@ $('capture').onclick=async()=>{
     if(!landmarker){
       say('Downloading the pose model…');
       const files=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
-      landmarker=await PoseLandmarker.createFromOptions(files,{runningMode:'VIDEO',baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task'}});
+      landmarker=await PoseLandmarker.createFromOptions(files,{runningMode:'VIDEO',baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task'},minPoseDetectionConfidence:.3,minPosePresenceConfidence:.3,minTrackingConfidence:.3});
     }
-    const total=Math.max(1,Math.floor(video.duration*FPS));let last=null,found=0;
+    const total=Math.max(1,Math.floor(video.duration*FPS));let last=null,found=0,start=0;
     for(let i=0;i<total;i++){
       await seekTo(i/FPS);
       const hit=landmarker.detectForVideo(video,stamp+=33).worldLandmarks[0];
       if(hit){
-        found++;
+        if(!found++)start=i/FPS;
         const now=hit.map(k=>new THREE.Vector3(k.x,-k.y,-k.z));
         last=last?now.map((v,n)=>last[n].clone().lerp(v,.6)):now; // smoothing
       }
@@ -146,7 +178,7 @@ $('capture').onclick=async()=>{
     }
     if(!found)throw new Error('no person was detected');
     const first=frames.find(Boolean);frames=frames.map(f=>f||first);
-    say(rig?'Done. Press Play.':'Done. Now upload a character.');
+    say(`Person found in ${found} of ${total} frames, first at ${start.toFixed(1)} s.`+(found<total*.9?' The other frames hold a still pose. Use a clip where the whole body is large, well lit and in view.':'')+(rig?' Press Play.':' Now upload a character.'));
     video.currentTime=0;
   }catch(err){frames=[];say('Capture failed: '+(err.message||err))}
   busy=false;$('vfile').disabled=false;ready();
