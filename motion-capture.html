@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Motion capture</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;background:#20333d;color:#eef4f2;font:15px system-ui,sans-serif}
+header,footer{display:flex;gap:16px;align-items:center;flex-wrap:wrap;padding:12px 16px}
+h1{font-size:18px;margin:0 auto 0 0}
+main{flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr;gap:2px}
+main>div{position:relative;min-height:0;background:#162630}
+video{width:100%;height:100%;object-fit:contain}
+canvas{display:block}
+button{font:inherit;padding:8px 14px;border:0;border-radius:4px;background:#ffc857;color:#20333d;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+#seek{flex:1;min-width:160px;accent-color:#ffc857}
+#status{width:100%;margin:0;color:#a9c4c4}
+@media(max-width:700px){main{grid-template-columns:1fr;grid-template-rows:1fr 1fr}}
+</style>
+<script type="importmap">{"imports":{
+"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head><body>
+<header><h1>Motion capture</h1>
+<label>Video <input type="file" id="vfile" accept="video/*"></label>
+<label>Character (.glb or .fbx) <input type="file" id="mfile" accept=".glb,.fbx"></label>
+<button id="capture" disabled>Capture motion</button>
+<button id="export" disabled>Download animation</button></header>
+<main><div><video id="video" muted playsinline></video></div><div id="stage"></div></main>
+<footer><button id="play" disabled>Play</button><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Timeline">
+<p id="status" role="status">Choose a video showing one person, head to feet.</p></footer>
+
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {FBXLoader} from 'three/addons/loaders/FBXLoader.js';
+import {GLTFExporter} from 'three/addons/exporters/GLTFExporter.js';
+import {FilesetResolver,PoseLandmarker} from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+
+const $=id=>document.getElementById(id), video=$('video'), say=t=>$('status').textContent=t;
+const V=()=>new THREE.Vector3(), Q=()=>new THREE.Quaternion(), FPS=30;
+let frames=[], model=null, rig=null, landmarker=null, stamp=0, busy=false;
+
+// 3D view
+const stage=$('stage'), scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera(40,1,.05,100);
+const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true}); stage.append(renderer.domElement);
+camera.position.set(0,1.2,4);
+const orbit=new OrbitControls(camera,renderer.domElement); orbit.target.set(0,.9,0); orbit.update();
+scene.add(new THREE.HemisphereLight(0xffffff,0x334455,2.5), new THREE.GridHelper(6,12,0x6d8f95,0x3d5a64));
+const sun=new THREE.DirectionalLight(0xffffff,1.5); sun.position.set(2,4,3); scene.add(sun);
+new ResizeObserver(()=>{const {clientWidth:w,clientHeight:h}=stage;renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix()}).observe(stage);
+
+// Loading files
+function ready(){
+  $('capture').disabled=busy||!video.videoWidth;
+  $('play').disabled=busy||!frames.length;
+  $('export').disabled=busy||!frames.length||!rig;
+}
+$('vfile').onchange=e=>{const f=e.target.files[0];if(!f)return;frames=[];video.src=URL.createObjectURL(f);video.onloadeddata=()=>{ready();say('Video loaded. Press Capture motion.')};video.onerror=()=>say('This browser cannot play that video. Try an MP4 (H.264).')};
+
+$('mfile').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try{
+    const data=await f.arrayBuffer();
+    const obj=/\.fbx$/i.test(f.name)?new FBXLoader().parse(data,''):(await new GLTFLoader().parseAsync(data,'')).scene;
+    if(model)scene.remove(model);
+    model=new THREE.Group();model.add(obj);scene.add(model);
+    rig=buildRig(obj);ready();
+    say(rig?'Character loaded.':'No Mixamo-style skeleton found. Rig the character at mixamo.com, then upload it again.');
+  }catch(err){say('Could not read that model: '+err.message)}
+};
+
+// Retargeting (Mixamo bone names)
+const LIMBS=[['LeftArm','LeftForeArm',11,13],['LeftForeArm','LeftHand',13,15],['RightArm','RightForeArm',12,14],['RightForeArm','RightHand',14,16],
+['LeftUpLeg','LeftLeg',23,25],['LeftLeg','LeftFoot',25,27],['RightUpLeg','RightLeg',24,26],['RightLeg','RightFoot',26,28],
+['LeftFoot','LeftToeBase',27,31],['RightFoot','RightToeBase',28,32]];
+const pos=b=>b.getWorldPosition(V());
+function basis(across,up){
+  const y=up.clone().normalize(), x=across.clone().addScaledVector(y,-across.dot(y)).normalize();
+  return Q().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x,y,x.clone().cross(y)));
+}
+function buildRig(obj){
+  const all=[];obj.traverse(o=>all.push(o));
+  const get=n=>all.find(o=>o.name.endsWith(n));
+  const names=['Hips','Spine2','LeftArm','RightArm','LeftUpLeg','RightUpLeg'];
+  if(!names.every(get))return null;
+  obj.updateMatrixWorld(true);
+  // scale to 1.7 m tall
+  const ys=all.filter(o=>o.isBone).map(b=>pos(b).y);
+  obj.scale.multiplyScalar(1.6/(Math.max(...ys)-Math.min(...ys)));
+  obj.updateMatrixWorld(true);
+  const rest=new Map(all.map(o=>[o,{local:o.quaternion.clone(),world:o.getWorldQuaternion(Q())}]));
+  const mid=(a,b)=>pos(get(a)).add(pos(get(b))).multiplyScalar(.5);
+  const up=mid('LeftArm','RightArm').sub(mid('LeftUpLeg','RightUpLeg'));
+  const torso=(a,b)=>basis(pos(get(a)).sub(pos(get(b))),up);
+  const feet=['LeftToeBase','RightToeBase','LeftFoot','RightFoot'].map(get).filter(Boolean);
+  const floor=Math.min(...feet.map(b=>pos(b).y));
+  model.position.y=-floor+.03;
+  return {get,rest,feet,all,
+    hips:torso('LeftUpLeg','RightUpLeg'), chest:torso('LeftArm','RightArm'),
+    limbs:LIMBS.filter(([a,b])=>get(a)&&get(b)).map(([a,b,i,j])=>({bone:get(a),dir:pos(get(b)).sub(pos(get(a))).normalize(),i,j}))};
+}
+function setWorld(bone,q){
+  bone.quaternion.copy(bone.parent.getWorldQuaternion(Q()).invert().multiply(q));
+  bone.updateWorldMatrix(false,true);
+}
+function pose(p){
+  if(!rig)return;
+  for(const o of rig.all)o.quaternion.copy(rig.rest.get(o).local);
+  model.position.y=0;model.updateMatrixWorld(true);
+  const mid=(a,b)=>p[a].clone().add(p[b]).multiplyScalar(.5);
+  const up=mid(11,12).sub(mid(23,24));
+  const turn=(name,now,was)=>{const b=rig.get(name);setWorld(b,now.multiply(was.clone().invert()).multiply(rig.rest.get(b).world))};
+  turn('Hips',basis(p[23].clone().sub(p[24]),up),rig.hips);
+  turn('Spine2',basis(p[11].clone().sub(p[12]),up),rig.chest);
+  for(const l of rig.limbs){
+    const d=p[l.j].clone().sub(p[l.i]).normalize();
+    setWorld(l.bone,Q().setFromUnitVectors(l.dir,d).multiply(rig.rest.get(l.bone).world));
+  }
+  // keep the lowest foot on the floor
+  model.position.y=.03-Math.min(...rig.feet.map(b=>pos(b).y));
+}
+
+// Capture
+const seekTo=t=>new Promise(r=>{if(Math.abs(video.currentTime-t)<.001)return r();video.onseeked=()=>{video.onseeked=null;r()};video.currentTime=t});
+$('capture').onclick=async()=>{
+  busy=true;ready();video.pause();frames=[];
+  $('vfile').disabled=true;
+  try{
+    if(!landmarker){
+      say('Downloading the pose model…');
+      const files=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+      landmarker=await PoseLandmarker.createFromOptions(files,{runningMode:'VIDEO',baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task'}});
+    }
+    const total=Math.max(1,Math.floor(video.duration*FPS));let last=null,found=0;
+    for(let i=0;i<total;i++){
+      await seekTo(i/FPS);
+      const hit=landmarker.detectForVideo(video,stamp+=33).worldLandmarks[0];
+      if(hit){
+        found++;
+        const now=hit.map(k=>new THREE.Vector3(k.x,-k.y,-k.z));
+        last=last?now.map((v,n)=>last[n].clone().lerp(v,.6)):now; // smoothing
+      }
+      frames.push(last);
+      if(i%10==0)say(`Capturing… ${Math.round(100*i/total)}%`);
+    }
+    if(!found)throw new Error('no person was detected');
+    const first=frames.find(Boolean);frames=frames.map(f=>f||first);
+    say(rig?'Done. Press Play.':'Done. Now upload a character.');
+    video.currentTime=0;
+  }catch(err){frames=[];say('Capture failed: '+(err.message||err))}
+  busy=false;$('vfile').disabled=false;ready();
+};
+
+// Playback and export
+$('play').onclick=()=>video.paused?video.play():video.pause();
+video.onplay=()=>$('play').textContent='Pause';
+video.onpause=()=>$('play').textContent='Play';
+$('seek').oninput=e=>{if(!busy&&video.duration)video.currentTime=e.target.value/1000*video.duration};
+
+$('export').onclick=()=>{
+  video.pause();
+  const bones=[rig.get('Hips'),rig.get('Spine2'),...rig.limbs.map(l=>l.bone)];
+  const moved=rig.all.filter(o=>o.isBone&&bones.includes(o));
+  const times=frames.map((_,i)=>i/FPS), rot=moved.map(()=>[]), height=[];
+  for(const f of frames){pose(f);moved.forEach((b,n)=>rot[n].push(...b.quaternion.toArray()));height.push(model.position.x,model.position.y,model.position.z)}
+  model.name='CaptureRoot';
+  const tracks=moved.map((b,n)=>new THREE.QuaternionKeyframeTrack(b.uuid+'.quaternion',times,rot[n]));
+  tracks.push(new THREE.VectorKeyframeTrack(model.uuid+'.position',times,height));
+  for(const o of rig.all)o.quaternion.copy(rig.rest.get(o).local);
+  model.position.y=0;
+  new GLTFExporter().parse(model,glb=>{
+    const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([glb]));a.download='captured-animation.glb';a.click();
+    say('Animation downloaded.');
+  },err=>say('Export failed: '+err.message),{binary:true,animations:[new THREE.AnimationClip('capture',-1,tracks)]});
+};
+
+renderer.setAnimationLoop(()=>{
+  if(frames.length&&!busy){
+    pose(frames[Math.min(frames.length-1,Math.floor(video.currentTime*FPS))]);
+    if(video.duration)$('seek').value=video.currentTime/video.duration*1000;
+  }
+  renderer.render(scene,camera);
+});
+</script></body></html>
